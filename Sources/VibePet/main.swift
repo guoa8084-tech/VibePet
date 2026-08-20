@@ -5,12 +5,14 @@ private final class PixelArtView: NSView {
     private var bitmapFrames: [NSBitmapImageRep]
     private var frameIndex = 0
     private var isMirrored = false
+    private var isAnimationPaused = false
     private var animationTimer: Timer?
     private var dragStartMouseLocation = NSPoint.zero
     private var dragStartWindowOrigin = NSPoint.zero
     private(set) var isDragging = false
     var onDragBegan: (() -> Void)?
     var onDragEnded: (() -> Void)?
+    var onContextMenuRequested: ((NSEvent) -> Void)?
 
     init(frame: NSRect, images: [NSImage]) {
         self.images = images
@@ -22,6 +24,7 @@ private final class PixelArtView: NSView {
             repeats: true
         ) { [weak self] _ in
             guard let self else { return }
+            guard !self.isAnimationPaused else { return }
             self.frameIndex = (self.frameIndex + 1) % self.images.count
             self.needsDisplay = true
         }
@@ -43,6 +46,10 @@ private final class PixelArtView: NSView {
         self.isMirrored = mirrored
         frameIndex = 0
         needsDisplay = true
+    }
+
+    func setAnimationPaused(_ paused: Bool) {
+        isAnimationPaused = paused
     }
 
     override func draw(_ dirtyRect: NSRect) {
@@ -100,6 +107,12 @@ private final class PixelArtView: NSView {
         onDragEnded?()
     }
 
+    override func rightMouseDown(with event: NSEvent) {
+        let point = convert(event.locationInWindow, from: nil)
+        guard containsVisiblePixel(at: point) else { return }
+        onContextMenuRequested?(event)
+    }
+
     private static func bitmapRepresentation(for image: NSImage) -> NSBitmapImageRep? {
         guard let data = image.tiffRepresentation else { return nil }
         return NSBitmapImageRep(data: data)
@@ -120,7 +133,10 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
     private var idleTimer: Timer?
     private var movementTimer: Timer?
     private var mousePassThroughTimer: Timer?
+    private var greetingTimer: Timer?
+    private var greetingWindow: NSPanel?
     private var movementState = MovementState.idle
+    private var isPaused = false
     private var homeX: CGFloat = 0
     private var targetX: CGFloat = 0
     private var outwardDirection: CGFloat = 1
@@ -162,6 +178,10 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
         petView.onDragEnded = { [weak self] in
             self?.finishDragging()
         }
+        petView.onContextMenuRequested = { [weak self, weak petView] event in
+            guard let self, let petView else { return }
+            self.showContextMenu(for: event, in: petView)
+        }
 
         if let visibleFrame = NSScreen.main?.visibleFrame {
             let margin: CGFloat = 24
@@ -198,6 +218,8 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
         movementState = .idle
         petView?.play(images: idleImages)
         idleTimer?.invalidate()
+        idleTimer = nil
+        guard !isPaused else { return }
         idleTimer = Timer.scheduledTimer(
             withTimeInterval: Double.random(in: 4...8),
             repeats: false
@@ -207,6 +229,7 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func startWalking() {
+        guard !isPaused else { return }
         guard let window, let screenFrame = window.screen?.visibleFrame else {
             scheduleNextWalk()
             return
@@ -238,6 +261,10 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
         movementState = .walkingOut
         petView?.play(images: walkImages, mirrored: outwardDirection > 0)
 
+        startMovementTimer()
+    }
+
+    private func startMovementTimer() {
         movementTimer?.invalidate()
         movementTimer = Timer.scheduledTimer(
             withTimeInterval: 1.0 / 60.0,
@@ -248,7 +275,7 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func updateMovement() {
-        guard let window else { return }
+        guard !isPaused, let window else { return }
 
         let step: CGFloat = 1.5
         var origin = window.frame.origin
@@ -278,6 +305,7 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
         }
 
         window.setFrameOrigin(origin)
+        positionGreetingWindow()
     }
 
     private func startMousePassThroughMonitoring() {
@@ -295,6 +323,7 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
             let windowPoint = window.convertPoint(fromScreen: NSEvent.mouseLocation)
             let viewPoint = petView.convert(windowPoint, from: nil)
             window.ignoresMouseEvents = !petView.containsVisiblePixel(at: viewPoint)
+            self.positionGreetingWindow()
         }
     }
 
@@ -312,6 +341,119 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
         guard let window else { return }
         homeX = window.frame.minX
         scheduleNextWalk()
+    }
+
+    private func showContextMenu(for event: NSEvent, in view: NSView) {
+        let menu = NSMenu()
+
+        let greetingItem = NSMenuItem(
+            title: "打招呼",
+            action: #selector(sayHello),
+            keyEquivalent: ""
+        )
+        greetingItem.target = self
+        menu.addItem(greetingItem)
+
+        let pauseItem = NSMenuItem(
+            title: isPaused ? "继续" : "暂停",
+            action: #selector(togglePause),
+            keyEquivalent: ""
+        )
+        pauseItem.target = self
+        menu.addItem(pauseItem)
+
+        menu.addItem(.separator())
+
+        let quitItem = NSMenuItem(
+            title: "退出",
+            action: #selector(quitApplication),
+            keyEquivalent: ""
+        )
+        quitItem.target = self
+        menu.addItem(quitItem)
+
+        NSMenu.popUpContextMenu(menu, with: event, for: view)
+    }
+
+    @objc private func sayHello() {
+        if greetingWindow == nil {
+            greetingWindow = makeGreetingWindow()
+        }
+        positionGreetingWindow()
+        greetingWindow?.orderFrontRegardless()
+
+        greetingTimer?.invalidate()
+        greetingTimer = Timer.scheduledTimer(withTimeInterval: 2.5, repeats: false) { [weak self] _ in
+            self?.greetingWindow?.orderOut(nil)
+        }
+    }
+
+    @objc private func togglePause() {
+        isPaused.toggle()
+        petView?.setAnimationPaused(isPaused)
+
+        idleTimer?.invalidate()
+        idleTimer = nil
+        movementTimer?.invalidate()
+        movementTimer = nil
+
+        guard !isPaused else { return }
+        if movementState == .idle {
+            scheduleNextWalk()
+        } else {
+            startMovementTimer()
+        }
+    }
+
+    @objc private func quitApplication() {
+        NSApp.terminate(nil)
+    }
+
+    private func makeGreetingWindow() -> NSPanel {
+        let bubbleSize = NSSize(width: 88, height: 38)
+        let panel = NSPanel(
+            contentRect: NSRect(origin: .zero, size: bubbleSize),
+            styleMask: [.borderless, .nonactivatingPanel],
+            backing: .buffered,
+            defer: false
+        )
+        panel.backgroundColor = .clear
+        panel.isOpaque = false
+        panel.hasShadow = true
+        panel.level = .floating
+        panel.ignoresMouseEvents = true
+        panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+
+        let background = NSVisualEffectView(frame: NSRect(origin: .zero, size: bubbleSize))
+        background.material = .popover
+        background.blendingMode = .withinWindow
+        background.state = .active
+        background.wantsLayer = true
+        background.layer?.cornerRadius = 10
+
+        let label = NSTextField(labelWithString: "你好呀")
+        label.alignment = .center
+        label.font = .systemFont(ofSize: 15, weight: .medium)
+        label.frame = NSRect(x: 8, y: 9, width: bubbleSize.width - 16, height: 20)
+        background.addSubview(label)
+        panel.contentView = background
+        return panel
+    }
+
+    private func positionGreetingWindow() {
+        guard
+            let petWindow = window,
+            let greetingWindow
+        else { return }
+
+        let gap: CGFloat = 8
+        let screenFrame = petWindow.screen?.visibleFrame
+        var x = petWindow.frame.maxX + gap
+        if let screenFrame, x + greetingWindow.frame.width > screenFrame.maxX {
+            x = petWindow.frame.minX - greetingWindow.frame.width - gap
+        }
+        let y = petWindow.frame.midY - greetingWindow.frame.height / 2
+        greetingWindow.setFrameOrigin(NSPoint(x: x, y: y))
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
