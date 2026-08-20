@@ -1,11 +1,22 @@
 import AppKit
 
 private final class PixelArtView: NSView {
-    private let image: NSImage
+    private let images: [NSImage]
+    private var frameIndex = 0
+    private var animationTimer: Timer?
 
-    init(frame: NSRect, image: NSImage) {
-        self.image = image
+    init(frame: NSRect, images: [NSImage]) {
+        self.images = images
         super.init(frame: frame)
+
+        animationTimer = Timer.scheduledTimer(
+            withTimeInterval: 0.14,
+            repeats: true
+        ) { [weak self] _ in
+            guard let self else { return }
+            self.frameIndex = (self.frameIndex + 1) % self.images.count
+            self.needsDisplay = true
+        }
     }
 
     @available(*, unavailable)
@@ -17,6 +28,7 @@ private final class PixelArtView: NSView {
 
     override func draw(_ dirtyRect: NSRect) {
         guard let context = NSGraphicsContext.current else { return }
+        let image = images[frameIndex]
         context.imageInterpolation = .none
         image.draw(
             in: bounds,
@@ -31,13 +43,17 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
     private var window: NSWindow?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        guard
-            let imageURL = Bundle.main.url(
-                forResource: "capvolt",
-                withExtension: "png"
-            ),
-            let image = NSImage(contentsOf: imageURL)
-        else {
+        let images = (1...6).compactMap { frameNumber -> NSImage? in
+            let filename = String(format: "%02d", frameNumber)
+            guard let imageURL = Bundle.main.url(
+                forResource: filename,
+                withExtension: "png",
+                subdirectory: "scratch"
+            ) else { return nil }
+            return NSImage(contentsOf: imageURL)
+        }
+
+        guard images.count == 6 else {
             NSApp.terminate(nil)
             return
         }
@@ -59,7 +75,7 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
         window.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
         window.contentView = PixelArtView(
             frame: NSRect(origin: .zero, size: size),
-            image: image
+            images: images
         )
 
         if let visibleFrame = NSScreen.main?.visibleFrame {
