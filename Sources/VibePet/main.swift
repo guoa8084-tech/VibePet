@@ -2,12 +2,19 @@ import AppKit
 
 private final class PixelArtView: NSView {
     private var images: [NSImage]
+    private var bitmapFrames: [NSBitmapImageRep]
     private var frameIndex = 0
     private var isMirrored = false
     private var animationTimer: Timer?
+    private var dragStartMouseLocation = NSPoint.zero
+    private var dragStartWindowOrigin = NSPoint.zero
+    private(set) var isDragging = false
+    var onDragBegan: (() -> Void)?
+    var onDragEnded: (() -> Void)?
 
     init(frame: NSRect, images: [NSImage]) {
         self.images = images
+        self.bitmapFrames = images.compactMap(Self.bitmapRepresentation)
         super.init(frame: frame)
 
         animationTimer = Timer.scheduledTimer(
@@ -26,9 +33,13 @@ private final class PixelArtView: NSView {
     }
 
     override var isOpaque: Bool { false }
+    override var acceptsFirstResponder: Bool { true }
+
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 
     func play(images: [NSImage], mirrored: Bool = false) {
         self.images = images
+        bitmapFrames = images.compactMap(Self.bitmapRepresentation)
         self.isMirrored = mirrored
         frameIndex = 0
         needsDisplay = true
@@ -53,6 +64,46 @@ private final class PixelArtView: NSView {
         )
         context.restoreGraphicsState()
     }
+
+    func containsVisiblePixel(at point: NSPoint) -> Bool {
+        guard bounds.contains(point), frameIndex < bitmapFrames.count else { return false }
+        let bitmap = bitmapFrames[frameIndex]
+        var normalizedX = point.x / bounds.width
+        if isMirrored { normalizedX = 1 - normalizedX }
+        let normalizedY = point.y / bounds.height
+        let pixelX = min(max(Int(normalizedX * CGFloat(bitmap.pixelsWide)), 0), bitmap.pixelsWide - 1)
+        let pixelY = min(max(Int(normalizedY * CGFloat(bitmap.pixelsHigh)), 0), bitmap.pixelsHigh - 1)
+        return (bitmap.colorAt(x: pixelX, y: pixelY)?.alphaComponent ?? 0) > 0.05
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        let point = convert(event.locationInWindow, from: nil)
+        guard containsVisiblePixel(at: point), let window else { return }
+        isDragging = true
+        dragStartMouseLocation = NSEvent.mouseLocation
+        dragStartWindowOrigin = window.frame.origin
+        onDragBegan?()
+    }
+
+    override func mouseDragged(with event: NSEvent) {
+        guard isDragging, let window else { return }
+        let mouseLocation = NSEvent.mouseLocation
+        window.setFrameOrigin(NSPoint(
+            x: dragStartWindowOrigin.x + mouseLocation.x - dragStartMouseLocation.x,
+            y: dragStartWindowOrigin.y + mouseLocation.y - dragStartMouseLocation.y
+        ))
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        guard isDragging else { return }
+        isDragging = false
+        onDragEnded?()
+    }
+
+    private static func bitmapRepresentation(for image: NSImage) -> NSBitmapImageRep? {
+        guard let data = image.tiffRepresentation else { return nil }
+        return NSBitmapImageRep(data: data)
+    }
 }
 
 private final class AppDelegate: NSObject, NSApplicationDelegate {
@@ -68,6 +119,7 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
     private var walkImages: [NSImage] = []
     private var idleTimer: Timer?
     private var movementTimer: Timer?
+    private var mousePassThroughTimer: Timer?
     private var movementState = MovementState.idle
     private var homeX: CGFloat = 0
     private var targetX: CGFloat = 0
@@ -100,8 +152,16 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
         window.level = .floating
         window.isMovable = false
         window.isMovableByWindowBackground = false
+        window.acceptsMouseMovedEvents = true
         window.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
         window.contentView = petView
+
+        petView.onDragBegan = { [weak self] in
+            self?.beginDragging()
+        }
+        petView.onDragEnded = { [weak self] in
+            self?.finishDragging()
+        }
 
         if let visibleFrame = NSScreen.main?.visibleFrame {
             let margin: CGFloat = 24
@@ -118,6 +178,7 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
         window.orderFrontRegardless()
         self.petView = petView
         self.window = window
+        startMousePassThroughMonitoring()
         scheduleNextWalk()
     }
 
@@ -151,13 +212,26 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
             return
         }
 
-        outwardDirection = Bool.random() ? 1 : -1
         let margin: CGFloat = 24
         let minimumX = screenFrame.minX + margin
         let maximumX = screenFrame.maxX - window.frame.width - margin
+        let leftSpace = max(homeX - minimumX, 0)
+        let rightSpace = max(maximumX - homeX, 0)
+
+        if leftSpace < 40 && rightSpace < 40 {
+            scheduleNextWalk()
+            return
+        } else if leftSpace < 40 {
+            outwardDirection = 1
+        } else if rightSpace < 40 {
+            outwardDirection = -1
+        } else {
+            outwardDirection = Bool.random() ? 1 : -1
+        }
+
         let availableDistance = outwardDirection > 0
-            ? maximumX - homeX
-            : homeX - minimumX
+            ? rightSpace
+            : leftSpace
         let distance = min(CGFloat.random(in: 140...260), availableDistance)
 
         targetX = homeX + outwardDirection * distance
@@ -204,6 +278,40 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
         }
 
         window.setFrameOrigin(origin)
+    }
+
+    private func startMousePassThroughMonitoring() {
+        mousePassThroughTimer?.invalidate()
+        mousePassThroughTimer = Timer.scheduledTimer(
+            withTimeInterval: 1.0 / 60.0,
+            repeats: true
+        ) { [weak self] _ in
+            guard let self, let window = self.window, let petView = self.petView else { return }
+            if petView.isDragging {
+                window.ignoresMouseEvents = false
+                return
+            }
+
+            let windowPoint = window.convertPoint(fromScreen: NSEvent.mouseLocation)
+            let viewPoint = petView.convert(windowPoint, from: nil)
+            window.ignoresMouseEvents = !petView.containsVisiblePixel(at: viewPoint)
+        }
+    }
+
+    private func beginDragging() {
+        idleTimer?.invalidate()
+        idleTimer = nil
+        movementTimer?.invalidate()
+        movementTimer = nil
+        movementState = .idle
+        petView?.play(images: idleImages)
+        window?.ignoresMouseEvents = false
+    }
+
+    private func finishDragging() {
+        guard let window else { return }
+        homeX = window.frame.minX
+        scheduleNextWalk()
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
