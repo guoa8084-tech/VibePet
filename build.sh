@@ -11,7 +11,7 @@ rm -rf "$contents_dir/Resources/scratch" "$contents_dir/Resources/walk"
 swiftc \
   -sdk "$(xcrun --sdk macosx --show-sdk-path)" \
   -framework AppKit \
-  "$project_dir/Sources/VibePet/main.swift" \
+  "$project_dir/Sources/VibePet/"*.swift \
   -o "$contents_dir/MacOS/VibePet"
 
 cp "$project_dir/Info.plist" "$contents_dir/Info.plist"

@@ -135,6 +135,7 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
     private var mousePassThroughTimer: Timer?
     private var greetingTimer: Timer?
     private var greetingWindow: NSPanel?
+    private var chatWindowController: ChatWindowController?
     private var movementState = MovementState.idle
     private var isPaused = false
     private var homeX: CGFloat = 0
@@ -354,6 +355,14 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
         greetingItem.target = self
         menu.addItem(greetingItem)
 
+        let chatItem = NSMenuItem(
+            title: "聊天",
+            action: #selector(openChat),
+            keyEquivalent: ""
+        )
+        chatItem.target = self
+        menu.addItem(chatItem)
+
         let pauseItem = NSMenuItem(
             title: isPaused ? "继续" : "暂停",
             action: #selector(togglePause),
@@ -403,6 +412,16 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
         } else {
             startMovementTimer()
         }
+    }
+
+    @objc private func openChat() {
+        if chatWindowController == nil {
+            let avatar = idleImages.first
+            chatWindowController = ChatWindowController(avatar: avatar)
+        }
+        NSApp.activate(ignoringOtherApps: true)
+        chatWindowController?.showWindow(nil)
+        chatWindowController?.window?.makeKeyAndOrderFront(nil)
     }
 
     @objc private func quitApplication() {
