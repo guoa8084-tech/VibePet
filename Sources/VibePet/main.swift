@@ -143,6 +143,7 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
     private var outwardDirection: CGFloat = 1
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        installEditMenu()
         idleImages = loadImages(count: 6, subdirectory: "scratch")
         walkImages = loadImages(count: 8, subdirectory: "walk")
 
@@ -201,6 +202,23 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
         self.window = window
         startMousePassThroughMonitoring()
         scheduleNextWalk()
+    }
+
+    private func installEditMenu() {
+        let mainMenu = NSMenu()
+        let editMenuItem = NSMenuItem()
+        let editMenu = NSMenu(title: "编辑")
+
+        editMenu.addItem(withTitle: "撤销", action: Selector(("undo:")), keyEquivalent: "z")
+        editMenu.addItem(.separator())
+        editMenu.addItem(withTitle: "剪切", action: #selector(NSText.cut(_:)), keyEquivalent: "x")
+        editMenu.addItem(withTitle: "复制", action: #selector(NSText.copy(_:)), keyEquivalent: "c")
+        editMenu.addItem(withTitle: "粘贴", action: #selector(NSText.paste(_:)), keyEquivalent: "v")
+        editMenu.addItem(withTitle: "全选", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
+
+        editMenuItem.submenu = editMenu
+        mainMenu.addItem(editMenuItem)
+        NSApp.mainMenu = mainMenu
     }
 
     private func loadImages(count: Int, subdirectory: String) -> [NSImage] {

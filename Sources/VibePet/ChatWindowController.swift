@@ -4,6 +4,11 @@ final class ChatWindowController: NSWindowController, NSTextFieldDelegate {
     private let messageStack = NSStackView()
     private let scrollView = NSScrollView()
     private let inputField = NSTextField()
+    private let sendButton = NSButton(title: "发送", target: nil, action: nil)
+    private let statusLabel = NSTextField(labelWithString: "在线")
+    private var conversation: [AIHubMixMessage] = []
+    private var typewriterTimer: Timer?
+    private var isRequesting = false
 
     init(avatar: NSImage?) {
         let window = NSWindow(
@@ -59,14 +64,19 @@ final class ChatWindowController: NSWindowController, NSTextFieldDelegate {
         nameLabel.font = .systemFont(ofSize: 16, weight: .semibold)
         nameLabel.translatesAutoresizingMaskIntoConstraints = false
 
-        let statusLabel = NSTextField(labelWithString: "在线")
         statusLabel.font = .systemFont(ofSize: 11)
         statusLabel.textColor = .secondaryLabelColor
         statusLabel.translatesAutoresizingMaskIntoConstraints = false
 
+        let configButton = NSButton(title: "AI 配置", target: self, action: #selector(showConfiguration))
+        configButton.bezelStyle = .inline
+        configButton.font = .systemFont(ofSize: 12)
+        configButton.translatesAutoresizingMaskIntoConstraints = false
+
         header.addSubview(avatarView)
         header.addSubview(nameLabel)
         header.addSubview(statusLabel)
+        header.addSubview(configButton)
 
         let inputBar = NSVisualEffectView()
         inputBar.material = .contentBackground
@@ -86,7 +96,8 @@ final class ChatWindowController: NSWindowController, NSTextFieldDelegate {
         inputField.delegate = self
         inputField.translatesAutoresizingMaskIntoConstraints = false
 
-        let sendButton = NSButton(title: "发送", target: self, action: #selector(sendMessage))
+        sendButton.target = self
+        sendButton.action = #selector(sendMessage)
         sendButton.bezelStyle = .rounded
         sendButton.controlSize = .large
         sendButton.contentTintColor = .controlAccentColor
@@ -132,6 +143,8 @@ final class ChatWindowController: NSWindowController, NSTextFieldDelegate {
             nameLabel.bottomAnchor.constraint(equalTo: avatarView.centerYAnchor, constant: 1),
             statusLabel.leadingAnchor.constraint(equalTo: nameLabel.leadingAnchor),
             statusLabel.topAnchor.constraint(equalTo: nameLabel.bottomAnchor, constant: 2),
+            configButton.trailingAnchor.constraint(equalTo: header.trailingAnchor, constant: -14),
+            configButton.centerYAnchor.constraint(equalTo: header.centerYAnchor),
 
             inputBar.leadingAnchor.constraint(equalTo: root.leadingAnchor),
             inputBar.trailingAnchor.constraint(equalTo: root.trailingAnchor),
@@ -164,22 +177,162 @@ final class ChatWindowController: NSWindowController, NSTextFieldDelegate {
 
     @objc private func sendMessage() {
         let text = inputField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !text.isEmpty else { return }
+        guard !text.isEmpty, !isRequesting else { return }
+
+        guard let config = AIHubMixConfigStore.load(), config.isComplete else {
+            showMissingConfigurationAlert()
+            return
+        }
 
         inputField.stringValue = ""
         addMessage(text, fromUser: true)
+        conversation.append(AIHubMixMessage(role: "user", content: text))
+        setRequesting(true)
 
-        Timer.scheduledTimer(withTimeInterval: 0.35, repeats: false) { [weak self] _ in
-            self?.addMessage("我收到啦", fromUser: false)
+        let requestMessages = conversation
+        Task { [weak self] in
+            do {
+                let reply = try await AIHubMixClient.send(
+                    messages: requestMessages,
+                    config: config
+                )
+                DispatchQueue.main.async {
+                    guard let self else { return }
+                    self.conversation.append(AIHubMixMessage(role: "assistant", content: reply))
+                    self.showTypewriterReply(reply)
+                }
+            } catch {
+                DispatchQueue.main.async {
+                    guard let self else { return }
+                    self.addMessage("请求失败：\(error.localizedDescription)", fromUser: false)
+                    self.setRequesting(false)
+                }
+            }
         }
     }
 
-    private func addMessage(_ text: String, fromUser: Bool) {
+    private func setRequesting(_ requesting: Bool) {
+        isRequesting = requesting
+        inputField.isEnabled = !requesting
+        sendButton.isEnabled = !requesting
+        statusLabel.stringValue = requesting ? "正在思考…" : "在线"
+    }
+
+    private func showTypewriterReply(_ reply: String) {
+        typewriterTimer?.invalidate()
+        let row = addMessage("", fromUser: false)
+        let characters = Array(reply)
+        var index = 0
+        var displayedText = ""
+
+        typewriterTimer = Timer.scheduledTimer(withTimeInterval: 0.025, repeats: true) { [weak self, weak row] timer in
+            guard let self, let row else {
+                timer.invalidate()
+                return
+            }
+            guard index < characters.count else {
+                timer.invalidate()
+                self.typewriterTimer = nil
+                self.setRequesting(false)
+                return
+            }
+            displayedText.append(characters[index])
+            index += 1
+            row.updateText(displayedText)
+            self.window?.contentView?.layoutSubtreeIfNeeded()
+            self.scrollToBottom()
+        }
+    }
+
+    @discardableResult
+    private func addMessage(_ text: String, fromUser: Bool) -> MessageBubbleRow {
         let row = MessageBubbleRow(text: text, fromUser: fromUser)
         messageStack.addArrangedSubview(row)
         row.widthAnchor.constraint(equalTo: messageStack.widthAnchor).isActive = true
         window?.contentView?.layoutSubtreeIfNeeded()
         scrollToBottom()
+        return row
+    }
+
+    private func showMissingConfigurationAlert() {
+        guard let window else { return }
+        let alert = NSAlert()
+        alert.messageText = "请先配置 AIHubMix"
+        alert.informativeText = "发送消息前，需要填写 API Key、模型名称和接口地址。"
+        alert.alertStyle = .informational
+        alert.addButton(withTitle: "去配置")
+        alert.addButton(withTitle: "取消")
+        alert.beginSheetModal(for: window) { [weak self] response in
+            if response == .alertFirstButtonReturn {
+                self?.showConfiguration()
+            }
+        }
+    }
+
+    @objc private func showConfiguration() {
+        guard let window else { return }
+        let existing = AIHubMixConfigStore.load()
+
+        let apiKeyField = NSSecureTextField(frame: NSRect(x: 92, y: 76, width: 330, height: 24))
+        apiKeyField.stringValue = existing?.apiKey ?? ""
+        apiKeyField.placeholderString = "AIHubMix API Key"
+
+        let modelField = NSTextField(frame: NSRect(x: 92, y: 42, width: 330, height: 24))
+        modelField.stringValue = existing?.model ?? ""
+        modelField.placeholderString = "例如：gpt-4o-mini"
+
+        let endpointField = NSTextField(frame: NSRect(x: 92, y: 8, width: 330, height: 24))
+        endpointField.stringValue = existing?.endpoint ?? "https://aihubmix.com/v1/chat/completions"
+
+        let accessory = NSView(frame: NSRect(x: 0, y: 0, width: 422, height: 108))
+        let labels = ["API Key", "模型名称", "接口地址"]
+        let yPositions: [CGFloat] = [78, 44, 10]
+        for (labelText, y) in zip(labels, yPositions) {
+            let label = NSTextField(labelWithString: labelText)
+            label.alignment = .right
+            label.frame = NSRect(x: 0, y: y, width: 82, height: 20)
+            accessory.addSubview(label)
+        }
+        accessory.addSubview(apiKeyField)
+        accessory.addSubview(modelField)
+        accessory.addSubview(endpointField)
+
+        let alert = NSAlert()
+        alert.messageText = "AIHubMix 配置"
+        alert.informativeText = "配置仅保存在本机，不会提交到 Git。"
+        alert.alertStyle = .informational
+        alert.accessoryView = accessory
+        alert.addButton(withTitle: "保存")
+        alert.addButton(withTitle: "取消")
+
+        alert.beginSheetModal(for: window) { [weak self] response in
+            guard response == .alertFirstButtonReturn else { return }
+            let config = AIHubMixConfig(
+                apiKey: apiKeyField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines),
+                model: modelField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines),
+                endpoint: endpointField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+            )
+            guard config.isComplete else {
+                self?.showSimpleAlert(title: "配置不完整", message: "请填写 API Key、模型名称和接口地址。")
+                return
+            }
+            do {
+                try AIHubMixConfigStore.save(config)
+                self?.statusLabel.stringValue = "AIHubMix 已配置"
+            } catch {
+                self?.showSimpleAlert(title: "保存失败", message: error.localizedDescription)
+            }
+        }
+    }
+
+    private func showSimpleAlert(title: String, message: String) {
+        guard let window else { return }
+        let alert = NSAlert()
+        alert.messageText = title
+        alert.informativeText = message
+        alert.alertStyle = .warning
+        alert.addButton(withTitle: "好")
+        alert.beginSheetModal(for: window)
     }
 
     private func scrollToBottom() {
@@ -195,7 +348,10 @@ private final class FlippedView: NSView {
 }
 
 private final class MessageBubbleRow: NSView {
+    private let label: NSTextField
+
     init(text: String, fromUser: Bool) {
+        self.label = NSTextField(wrappingLabelWithString: text)
         super.init(frame: .zero)
         translatesAutoresizingMaskIntoConstraints = false
 
@@ -207,7 +363,6 @@ private final class MessageBubbleRow: NSView {
         ).cgColor
         bubble.translatesAutoresizingMaskIntoConstraints = false
 
-        let label = NSTextField(wrappingLabelWithString: text)
         label.font = .systemFont(ofSize: 14)
         label.textColor = fromUser ? .white : .labelColor
         label.maximumNumberOfLines = 0
@@ -235,5 +390,11 @@ private final class MessageBubbleRow: NSView {
     @available(*, unavailable)
     required init?(coder: NSCoder) {
         fatalError("init(coder:) has not been implemented")
+    }
+
+    func updateText(_ text: String) {
+        label.stringValue = text
+        label.invalidateIntrinsicContentSize()
+        needsLayout = true
     }
 }
